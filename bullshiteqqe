@@ -1,7 +1,6 @@
 if not game:IsLoaded() then game.Loaded:Wait() end
 
 local Players = game:GetService("Players")
-local ReplicatedFirst = game:GetService("ReplicatedFirst")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
@@ -9,38 +8,6 @@ local Http = game:GetService("HttpService")
 
 local player = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local camera = workspace.CurrentCamera
-
-------------------------------------------------------------------
--- REMOVE THE OTHER FLY IMPLEMENTATION
-------------------------------------------------------------------
-local function removeLegacyFly(character)
-    if character then
-        local root = character:FindFirstChild("HumanoidRootPart")
-            or character:WaitForChild("HumanoidRootPart", 6)
-
-        if root then
-            for _, objectName in ipairs({ "flyVel", "flyGyro" }) do
-                local object = root:FindFirstChild(objectName)
-                    or root:WaitForChild(objectName, 1)
-                if object then
-                    pcall(function() object:Destroy() end)
-                end
-            end
-        end
-    end
-
-    -- Still remove the old controllers even if this character has no root part.
-    for _, folderName in ipairs({ "Controllers", "Bootstrapper" }) do
-        local folder = ReplicatedFirst:FindFirstChild(folderName)
-        local controller = folder and folder:FindFirstChild("FlyController")
-        if controller then
-            pcall(function() controller:Destroy() end)
-        end
-    end
-end
-
-local startupCharacter = player.Character or player.CharacterAdded:Wait()
-task.spawn(removeLegacyFly, startupCharacter)
 
 -- re-running the script replaces the old copy cleanly
 local store = _G
@@ -1735,8 +1702,6 @@ bind(player.CharacterAdded, function(char)
 		setFlying(false, true)
 	end
 
-	-- Remove the legacy fly objects from the new character.
-	task.spawn(removeLegacyFly, char)
 
 	if rig and rig.character ~= char then
 		destroyFlightRig(rig)
