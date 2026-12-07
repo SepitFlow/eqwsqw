@@ -1,6 +1,7 @@
 if not game:IsLoaded() then game.Loaded:Wait() end
 
 local Players = game:GetService("Players")
+local ReplicatedFirst = game:GetService("ReplicatedFirst")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
@@ -8,6 +9,41 @@ local Http = game:GetService("HttpService")
 
 local player = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local camera = workspace.CurrentCamera
+
+------------------------------------------------------------------
+-- ONE-TIME CLEANUP OF THE OTHER FLY IMPLEMENTATION
+------------------------------------------------------------------
+-- This removes only the specifically named legacy instances from the
+-- local character and the two named ReplicatedFirst folders. It does not
+-- touch FlightHub's own FlyAttachment / LinearVelocity / AlignOrientation.
+local function removeLegacyFlyObjects(character)
+    if not character then return end
+
+    local root = character:FindFirstChild("HumanoidRootPart")
+        or character:WaitForChild("HumanoidRootPart", 10)
+    if not root then return end
+
+    for _, objectName in ipairs({ "flyVel", "flyGyro" }) do
+        local object = root:FindFirstChild(objectName)
+        if object then
+            pcall(function() object:Destroy() end)
+        end
+    end
+end
+
+local function removeLegacyFlyControllers()
+    for _, folderName in ipairs({ "Controllers", "Bootstrapper" }) do
+        local folder = ReplicatedFirst:FindFirstChild(folderName)
+        local controller = folder and folder:FindFirstChild("FlyController")
+        if controller then
+            pcall(function() controller:Destroy() end)
+        end
+    end
+end
+
+local startupCharacter = player.Character or player.CharacterAdded:Wait()
+task.spawn(removeLegacyFlyObjects, startupCharacter)
+removeLegacyFlyControllers()
 
 -- re-running the script replaces the old copy cleanly
 local store = _G
@@ -534,242 +570,105 @@ updateToggleUi()
 ------------------------------------------------------------------
 -- FLIGHT
 ------------------------------------------------------------------
--- Flight does not depend on Humanoid.Health or a one-time cached root part.
--- If a health/state script replaces the Humanoid or root, the rig is rebuilt.
-
-local function getFlightCharacterParts()
-	local character = player.Character
-	if not character or not character.Parent then
-		return nil, nil, nil
-	end
-
-	local humanoid = character:FindFirstChildOfClass("Humanoid")
-	local root = character:FindFirstChild("HumanoidRootPart")
-
-	-- Support custom characters that use a different root part name.
-	if not (root and root:IsA("BasePart") and root:IsDescendantOf(character)) then
-		root = nil
-		local primary = character.PrimaryPart
-		if primary and primary:IsA("BasePart") and primary:IsDescendantOf(character) then
-			root = primary
-		else
-			for _, name in ipairs({ "RootPart", "UpperTorso", "Torso" }) do
-				local candidate = character:FindFirstChild(name)
-				if candidate and candidate:IsA("BasePart") and candidate:IsDescendantOf(character) then
-					root = candidate
-					break
-				end
-			end
-		end
-	end
-
-	if not (root and root:IsA("BasePart") and root:IsDescendantOf(character)) then
-		return character, humanoid, nil
-	end
-
-	return character, humanoid, root
-end
-
-local function safeDestroy(instance)
-	if instance then
-		pcall(function() instance:Destroy() end)
-	end
-end
-
-local function safeStop(track, fadeTime)
-	if track then
-		pcall(function() track:Stop(fadeTime or 0.2) end)
-	end
-end
-
-local function destroyFlightRig(oldRig)
-	if not oldRig then return end
-
-	safeStop(oldRig.current, 0.15)
-	safeStop(oldRig.idle, 0.15)
-	safeStop(oldRig.move, 0.15)
-
-	safeDestroy(oldRig.lv)
-	safeDestroy(oldRig.ao)
-	safeDestroy(oldRig.att)
-
-	if oldRig.humanoid and oldRig.humanoid.Parent then
-		-- Only restore the property if it is still set to the value this script used.
-		if oldRig.changedAutoRotate and oldRig.humanoid.AutoRotate == false then
-			pcall(function()
-				oldRig.humanoid.AutoRotate = oldRig.previousAutoRotate
-			end)
-		end
-	end
-
-	for _, animation in ipairs(oldRig.animations or {}) do
-		safeDestroy(animation)
-	end
-end
-
-local function loadFlightAnimation(animator, animationId, savedAnimations)
-	if not animator then return nil end
-
-	local animation = Instance.new("Animation")
-	animation.AnimationId = animationId
-
-	local ok, track = pcall(function()
-		return animator:LoadAnimation(animation)
-	end)
-
-	if not ok or not track then
-		safeDestroy(animation)
+local function buildRig()
+	local char = player.Character
+	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not (humanoid and root and humanoid.Health > 0) then
 		return nil
 	end
 
-	table.insert(savedAnimations, animation)
-	track.Priority = Enum.AnimationPriority.Action
-	track.Looped = true
-	return track
-end
+	local animator = humanoid:FindFirstChildOfClass("Animator") or new("Animator", {}, humanoid)
 
-local function buildRig(character, humanoid, root)
-	if not (character and character.Parent and root and root.Parent) then
-		return nil
+	local att = new("Attachment", { Name = "FlyAttachment" }, root)
+	local lv = new("LinearVelocity", {
+		Attachment0 = att,
+		MaxForce = math.huge,
+		VelocityConstraintMode = Enum.VelocityConstraintMode.Vector,
+		RelativeTo = Enum.ActuatorRelativeTo.World,
+		VectorVelocity = Vector3.zero,
+	}, root)
+	local ao = new("AlignOrientation", {
+		Attachment0 = att,
+		Mode = Enum.OrientationAlignmentMode.OneAttachment,
+		MaxTorque = math.huge,
+		Responsiveness = CONFIG.LOOK_SMOOTHING,
+		RigidityEnabled = false,
+		CFrame = root.CFrame.Rotation,
+	}, root)
+
+	local function load(id)
+		local anim = new("Animation", { AnimationId = id }, nil)
+		local track = animator:LoadAnimation(anim)
+		track.Priority = Enum.AnimationPriority.Action
+		track.Looped = true
+		return track
 	end
-
-	local att, lv, ao
-	local ok, err = pcall(function()
-		att = Instance.new("Attachment")
-		att.Name = "FlightHub_FlyAttachment"
-		att.Parent = root
-
-		lv = Instance.new("LinearVelocity")
-		lv.Name = "FlightHub_LinearVelocity"
-		lv.Attachment0 = att
-		lv.MaxForce = math.huge
-		lv.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
-		lv.RelativeTo = Enum.ActuatorRelativeTo.World
-		lv.VectorVelocity = Vector3.zero
-		lv.Parent = root
-
-		ao = Instance.new("AlignOrientation")
-		ao.Name = "FlightHub_AlignOrientation"
-		ao.Attachment0 = att
-		ao.Mode = Enum.OrientationAlignmentMode.OneAttachment
-		ao.MaxTorque = math.huge
-		ao.Responsiveness = CONFIG.LOOK_SMOOTHING
-		ao.RigidityEnabled = false
-		ao.CFrame = root.CFrame.Rotation
-		ao.Parent = root
-	end)
-
-	if not ok then
-		safeDestroy(lv)
-		safeDestroy(ao)
-		safeDestroy(att)
-		warn("FlightHub: could not create flight constraints: " .. tostring(err))
-		return nil
-	end
-
-	local animator
-	if humanoid and humanoid.Parent then
-		animator = humanoid:FindFirstChildOfClass("Animator")
-		if not animator then
-			pcall(function()
-				animator = Instance.new("Animator")
-				animator.Parent = humanoid
-			end)
-		end
-	end
-
-	local animations = {}
-	local idle = loadFlightAnimation(animator, CONFIG.IDLE_ANIM, animations)
-	local move = loadFlightAnimation(animator, CONFIG.MOVE_ANIM, animations)
 
 	local startLook = root.CFrame.LookVector
 	local startFlat = Vector3.new(startLook.X, 0, startLook.Z)
 
 	local newRig = {
-		character = character,
 		humanoid = humanoid,
 		root = root,
 		animator = animator,
+		animate = char:FindFirstChild("Animate"),
 		att = att,
 		lv = lv,
 		ao = ao,
-		idle = idle,
-		move = move,
-		animations = animations,
+		idle = load(CONFIG.IDLE_ANIM),
+		move = load(CONFIG.MOVE_ANIM),
 		current = nil,
 		vel = Vector3.zero,
 		lastFlat = startFlat.Magnitude > 0.01 and startFlat.Unit or Vector3.new(0, 0, -1),
-		previousAutoRotate = nil,
-		changedAutoRotate = false,
 	}
 
-	-- Avoid the Humanoid fighting AlignOrientation, but do not force PlatformStand
-	-- or inspect Health; both can conflict with other character/health scripts.
-	if humanoid and humanoid.Parent then
-		local autoRotateOk, previous = pcall(function()
-			return humanoid.AutoRotate
-		end)
-		if autoRotateOk then
-			newRig.previousAutoRotate = previous
-			if previous ~= false then
-				pcall(function() humanoid.AutoRotate = false end)
-				newRig.changedAutoRotate = true
-			end
+	humanoid.Died:Connect(function()
+		if rig == newRig then
+			flying = false
+			rig = nil
+			updateToggleUi()
+			notify("Flight stopped: you died", "bad")
 		end
-	end
+	end)
 
 	return newRig
 end
 
-local function ensureFlightRig()
-	local character, humanoid, root = getFlightCharacterParts()
-	if not character or not root then
-		if rig then
-			destroyFlightRig(rig)
-			rig = nil
-		end
-		return false
-	end
-
-	local existingIsValid = rig
-		and rig.character == character
-		and rig.humanoid == humanoid
-		and rig.root == root
-		and rig.root.Parent ~= nil
-		and rig.lv and rig.lv.Parent == root
-		and rig.ao and rig.ao.Parent == root
-		and rig.att and rig.att.Parent == root
-
-	if existingIsValid then
-		return true
-	end
-
-	if rig then
-		destroyFlightRig(rig)
-		rig = nil
-	end
-
-	rig = buildRig(character, humanoid, root)
-	return rig ~= nil
-end
-
 local function setFlying(state, silent)
-	state = state == true
 	if state == flying then return end
 
 	if state then
+		local r = buildRig()
+		if not r then
+			notify("Can't fly right now (no character)", "warn")
+			return
+		end
+		rig = r
+		if rig.animate then rig.animate.Disabled = true end
+		rig.humanoid.PlatformStand = true
 		flying = true
-		ensureFlightRig() -- Heartbeat will retry if the character is still loading.
 		if not silent then notify("Flight enabled", "good", 1.8) end
 	else
 		flying = false
-		if rig then
-			destroyFlightRig(rig)
-			rig = nil
+		local r = rig
+		rig = nil
+		if r then
+			r.idle:Stop(0.2)
+			r.move:Stop(0.2)
+			r.lv:Destroy()
+			r.ao:Destroy()
+			r.att:Destroy()
+			if r.root.Parent then
+				if r.animate then r.animate.Disabled = false end
+				r.humanoid.PlatformStand = false
+				if r.humanoid.Health > 0 then
+					r.humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+				end
+			end
 		end
 		if not silent then notify("Flight disabled", "info", 1.8) end
 	end
-
 	updateToggleUi()
 end
 
@@ -785,27 +684,21 @@ bind(UserInputService.InputBegan, function(input, processed)
 end)
 
 bind(RunService.Heartbeat, function(dt)
-	if not flying then return end
-	if not ensureFlightRig() then return end
+	if not flying or not rig then return end
+	if not rig.root.Parent then
+		flying = false
+		rig = nil
+		updateToggleUi()
+		return
+	end
 
-	local activeRig = rig
-	if not activeRig then return end
-
-	local currentCamera = workspace.CurrentCamera or camera
-	if not currentCamera then return end
-
-	local camCF = currentCamera.CFrame
+	local camCF = camera.CFrame
 	local look = camCF.LookVector
 	local frozen = freecam.on
 
 	local moveVec = Vector3.zero
 	if not frozen and controls then
-		local ok, result = pcall(function()
-			return controls:GetMoveVector()
-		end)
-		if ok and typeof(result) == "Vector3" then
-			moveVec = result
-		end
+		moveVec = controls:GetMoveVector()
 	end
 
 	local dir = camCF:VectorToWorldSpace(Vector3.new(moveVec.X, 0, moveVec.Z))
@@ -815,38 +708,31 @@ bind(RunService.Heartbeat, function(dt)
 	else
 		dir = Vector3.zero
 	end
+	local alpha = 1 - math.exp(-CONFIG.MOVE_SMOOTHING * dt)
+	rig.vel = rig.vel:Lerp(dir * speedSetting, alpha)
+	rig.lv.VectorVelocity = rig.vel
 
-	local alpha = 1 - math.exp(-CONFIG.MOVE_SMOOTHING * math.max(dt, 0))
-	activeRig.vel = activeRig.vel:Lerp(dir * speedSetting, alpha)
-
-	local writeOk = pcall(function()
-		activeRig.lv.VectorVelocity = activeRig.vel
-
-		if not frozen then
-			local facing = hasInput and dir.Unit or look
-			local flat = Vector3.new(facing.X, 0, facing.Z)
-			if flat.Magnitude > 0.01 then
-				activeRig.lastFlat = flat.Unit
-			end
-
-			local pitch = math.asin(math.clamp(facing.Y, -1, 1)) * CONFIG.LOOK_STRENGTH
-			activeRig.ao.Responsiveness = hasInput and CONFIG.MOVE_TURN_SMOOTHING or CONFIG.LOOK_SMOOTHING
-			activeRig.ao.CFrame = CFrame.lookAt(Vector3.zero, activeRig.lastFlat) * CFrame.Angles(pitch, 0, 0)
+	if not frozen then
+		local facing = hasInput and dir.Unit or look
+		local flat = Vector3.new(facing.X, 0, facing.Z)
+		if flat.Magnitude > 0.01 then
+			rig.lastFlat = flat.Unit
 		end
-	end)
-
-	if not writeOk then
-		-- The character/root may have been replaced during this frame.
-		destroyFlightRig(activeRig)
-		if rig == activeRig then rig = nil end
-		return
+		local pitch = math.asin(math.clamp(facing.Y, -1, 1)) * CONFIG.LOOK_STRENGTH
+		rig.ao.Responsiveness = hasInput and CONFIG.MOVE_TURN_SMOOTHING or CONFIG.LOOK_SMOOTHING
+		rig.ao.CFrame = CFrame.lookAt(Vector3.zero, rig.lastFlat) * CFrame.Angles(pitch, 0, 0)
 	end
 
-	local want = hasInput and activeRig.move or activeRig.idle
-	if want and activeRig.current ~= want then
-		safeStop(activeRig.current, 0.2)
-		pcall(function() want:Play(0.25) end)
-		activeRig.current = want
+	for _, track in ipairs(rig.animator:GetPlayingAnimationTracks()) do
+		if track ~= rig.idle and track ~= rig.move then
+			track:Stop(0.25)
+		end
+	end
+	local want = hasInput and rig.move or rig.idle
+	if rig.current ~= want then
+		if rig.current then rig.current:Stop(0.3) end
+		want:Play(0.3)
+		rig.current = want
 	end
 end)
 
@@ -1679,34 +1565,13 @@ end
 ------------------------------------------------------------------
 -- RESPAWN
 ------------------------------------------------------------------
--- Flight is deliberately OFF during every character transition. The flight
--- system still avoids checking Humanoid.Health, so custom/infinite-health
--- systems do not prevent flight from being enabled on a live character.
-bind(player.CharacterRemoving, function(char)
-	-- Stop immediately when the current character is removed (death/reset).
-	if flying then
-		setFlying(false, true)
-	end
-
-	-- Defensive cleanup in case a rig exists while the toggle is already off.
-	if rig and rig.character == char then
-		destroyFlightRig(rig)
-		rig = nil
-	end
-	updateToggleUi()
-end)
-
 bind(player.CharacterAdded, function(char)
-	-- Backup reset: never let Heartbeat attach flight to a freshly spawned body.
-	if flying then
-		setFlying(false, true)
-	end
+	-- Re-run the one-time legacy cleanup for each newly spawned character.
+	task.spawn(removeLegacyFlyObjects, char)
+	removeLegacyFlyControllers()
 
-
-	if rig and rig.character ~= char then
-		destroyFlightRig(rig)
-		rig = nil
-	end
+	flying = false
+	rig = nil
 	updateToggleUi()
 
 	if viewing then
