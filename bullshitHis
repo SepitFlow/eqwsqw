@@ -619,6 +619,7 @@ local function buildRig()
 	local startFlat = Vector3.new(startLook.X, 0, startLook.Z)
 
 	local newRig = {
+		seat = humanoid.SeatPart, -- seat you were in (nil if standing)
 		humanoid = humanoid,
 		root = root,
 		animator = animator,
@@ -673,7 +674,16 @@ local function setFlying(state, silent)
 				if r.animate then r.animate.Disabled = false end
 				r.humanoid.PlatformStand = false
 				if not isHumanoidDead(r.humanoid) then
-					r.humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+					local seat = r.seat
+					if not silent and seat and seat.Parent and not seat.Disabled
+						and (seat.Occupant == nil or seat.Occupant == r.humanoid) then
+						-- go back to the seat and sit down again
+						r.root.AssemblyLinearVelocity = Vector3.zero
+						r.root.CFrame = seat.CFrame * CFrame.new(0, 2, 0)
+						seat:Sit(r.humanoid)
+					else
+						r.humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+					end
 				end
 			end
 		end
